@@ -5,6 +5,11 @@ import CoreBluetooth
 public class SwiftPrintBluetoothThermalPlugin: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate,  FlutterPlugin {
     var centralManager: CBCentralManager?  // Define una variable para guardar el gestor central de bluetooth
     var discoveredDevices: [String] = []  //lista de bluetooths encontrados
+    // Hold onto CBPeripheral instances we see during scanning, keyed by identifier UUID string.
+    // retrievePeripherals(withIdentifiers:) returns nothing for peripherals that iOS has never
+    // connected to before, so on a first-time connect we need to reuse the peripheral object
+    // we captured during didDiscover rather than asking CoreBluetooth to resurrect it.
+    var discoveredPeripherals: [String: CBPeripheral] = [:]
     var connectedPeripheral: CBPeripheral!  //dispositivo conectado
     var targetService: CBService? // Variable global para el servicio objetivo
     //var characteristics: [CBCharacteristic] = [] // Variable global para almacenar las características encontradas
@@ -69,6 +74,10 @@ public class SwiftPrintBluetoothThermalPlugin: NSObject, CBCentralManagerDelegat
       //print("buscando bluetooths");
       //let discoveredDevices = scanForBluetoothDevices(duration: 5.0)
       //print("Discovered devices: \(discoveredDevices)")
+      // Clear any devices found in previous scans so the returned list reflects
+      // only what is actually reachable right now.
+      discoveredDevices.removeAll()
+      discoveredPeripherals.removeAll()
       switch centralManager?.state {
         case .unknown:
             //print("El estado del bluetooth es desconocido")
@@ -105,35 +114,47 @@ public class SwiftPrintBluetoothThermalPlugin: NSObject, CBCentralManagerDelegat
 
     } 
     else if call.method == "connect"{
-        let macAddress = call.arguments as! String 
-        // Busca el dispositivo con la dirección MAC dada
-        let peripherals = centralManager?.retrievePeripherals(withIdentifiers: [UUID(uuidString: macAddress)!])
-        guard let peripheral = peripherals?.first else {
-          //print("No se encontró ningún dispositivo con la dirección MAC \(macAddress)")
-          result(false)
-          return
+        let macAddress = call.arguments as! String
+        var peripheral: CBPeripheral? = discoveredPeripherals[macAddress]
+
+        // Fallback: if we haven't seen the peripheral in this session (e.g. the app was
+        // restarted and is reconnecting to a previously paired device), ask CoreBluetooth
+        // for a cached instance. This path only works after iOS has connected to the
+        // peripheral at least once before.
+        if peripheral == nil, let uuid = UUID(uuidString: macAddress) {
+            peripheral = centralManager?.retrievePeripherals(withIdentifiers: [uuid]).first
+            if peripheral != nil {
+                NSLog("print_bluetooth_thermal: connect using retrievePeripherals fallback for \(macAddress)")
+            }
         }
 
-        // Intenta conectar con el dispositivo
-        centralManager?.connect(peripheral, options: nil)
+        guard let target = peripheral else {
+            NSLog("print_bluetooth_thermal: connect failed — no peripheral known for \(macAddress). Scan before connecting.")
+            result(false)
+            return
+        }
 
-        // Verifica si la conexión fue exitosa después de un tiempo de espera
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            if peripheral.state == .connected {
-                //print("Conexión exitosa con el dispositivo \(peripheral.name ?? "Desconocido")")
-                self.connectedPeripheral = peripheral
+        NSLog("print_bluetooth_thermal: connecting to \(target.name ?? "Unknown") [\(macAddress)]")
+        // Set delegate up front so didDiscoverServices/Characteristics fire on this instance.
+        target.delegate = self
+        centralManager?.connect(target, options: nil)
 
+        // Verifica si la conexión fue exitosa después de un tiempo de espera.
+        // Bumped from 5s to 6s — some BLE printers (e.g. RPP02N) take 5s+ to accept the connection.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            if target.state == .connected {
+                NSLog("print_bluetooth_thermal: connected to \(target.name ?? "Unknown")")
+                self.connectedPeripheral = target
                 self.connectedPeripheral.delegate = self
-                // Discover services of the connected peripheral
-                //se ejecuta los servicios descubiertos en primer peripheral
                 self.connectedPeripheral?.discoverServices(nil)
                 result(true)
             } else {
-                //print("La conexión con el dispositivo \(peripheral.name ?? "Desconocido") falló")
+                NSLog("print_bluetooth_thermal: connect timed out for \(target.name ?? "Unknown") — state=\(target.state.rawValue)")
+                self.centralManager?.cancelPeripheralConnection(target)
                 result(false)
             }
         }
-  
+
     }else if call.method == "connectionstatus"{
       if connectedPeripheral?.state == CBPeripheralState.connected {
           //print("El dispositivo periférico está conectado.")
@@ -252,15 +273,22 @@ public class SwiftPrintBluetoothThermalPlugin: NSObject, CBCentralManagerDelegat
 
   
     public func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String : Any], rssi RSSI: NSNumber) {
-        //print("Discovered \(peripheral.name ?? "Unknown") at \(RSSI) dBm")
         if let deviceName = peripheral.name {
             let deviceAddress = peripheral.identifier.uuidString
-            //print("name \(deviceName) Address: \(deviceAddress)")
             let device = "\(deviceName)#\(deviceAddress)"
             if !discoveredDevices.contains(device) {
                 discoveredDevices.append(device)
+                NSLog("print_bluetooth_thermal: discovered \(deviceName) [\(deviceAddress)] at \(RSSI) dBm")
             }
+            // Retain the peripheral so connect() can reuse this exact instance.
+            // Without this, iOS drops the object and a first-time connect fails.
+            discoveredPeripherals[deviceAddress] = peripheral
         }
+    }
+
+    // Surface connect failures in logs so users can diagnose what went wrong.
+    public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        NSLog("print_bluetooth_thermal: didFailToConnect \(peripheral.name ?? "Unknown") — \(error?.localizedDescription ?? "no error")")
     }
 
     //funcion para verificar si desconecto el dispositivo
@@ -314,27 +342,31 @@ public class SwiftPrintBluetoothThermalPlugin: NSObject, CBCentralManagerDelegat
         }
 
         if let discoveredCharacteristics = service.characteristics {
-            for characteristic in discoveredCharacteristics {
-                //print("characteristics found: \(characteristic.uuid)")
-            
-                let allowedCharacteristics = [
-                    CBUUID(string: "00001101-0000-1000-8000-00805F9B34FB"), 
-                    CBUUID(string: "49535343-8841-43F4-A8D4-ECBE34729BB3"), 
-                    CBUUID(string: "A76EB9E2-F3AC-4990-84CF-3A94D2426B2B")
-                ]
+            let allowedCharacteristics = [
+                CBUUID(string: "00001101-0000-1000-8000-00805F9B34FB"),
+                CBUUID(string: "49535343-8841-43F4-A8D4-ECBE34729BB3"),
+                CBUUID(string: "A76EB9E2-F3AC-4990-84CF-3A94D2426B2B")
+            ]
 
+            // First pass: try the well-known printer characteristic UUIDs.
+            for characteristic in discoveredCharacteristics {
                 if allowedCharacteristics.contains(characteristic.uuid) {
-                    targetCharacteristic = characteristic // Guarda la característica objetivo en la variable global
-                    print("Target characteristic found: \(characteristic.uuid)")
-                 
-                    if characteristic.properties.contains(.write) {
-                        // La característica admite escritura
-                        print("characteristics found: \(characteristic.uuid) La característica admite escritura")
-                    } else {
-                        // La característica no admite escritura
-                        print("characteristics found: \(characteristic.uuid) La característica no admite escritura")
+                    targetCharacteristic = characteristic
+                    NSLog("print_bluetooth_thermal: target characteristic set: \(characteristic.uuid)")
+                    return
+                }
+            }
+
+            // Fallback: accept any writable characteristic. Printers with non-standard
+            // UUIDs (e.g. some RPP02N firmware revisions) otherwise leave us with no
+            // characteristic and all writes silently fail.
+            if targetCharacteristic == nil {
+                for characteristic in discoveredCharacteristics {
+                    if characteristic.properties.contains(.write) || characteristic.properties.contains(.writeWithoutResponse) {
+                        targetCharacteristic = characteristic
+                        NSLog("print_bluetooth_thermal: fallback writable characteristic set: \(characteristic.uuid)")
+                        return
                     }
-                    break
                 }
             }
         }
